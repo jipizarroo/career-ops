@@ -1,0 +1,9 @@
+{
+  "python_version": "3.12",
+  "source_url": "https://codeload.github.com/jipizarroo/JobSpy/zip/68b88d6909a2342ad75fbb945c4204a3a7ed6665",
+  "source_commit": "68b88d6909a2342ad75fbb945c4204a3a7ed6665",
+  "source_sha256": "0ed59e076c8bd70928d26ed53ad361cb3e5e79ffddff302e7750974d95d4fbb2",
+  "wheel_sha256": "8b5ace6c3d19612868d739673d4fcdb8f6f8b428984d44174668dc7ed0599cea",
+  "wheel_version": "1.4.1",
+  "wheel_package_files_verified": 37
+}

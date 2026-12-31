@@ -1,0 +1,410 @@
+#!/usr/bin/env node
+
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { load } from 'js-yaml';
+import { getCareerOpsRoot } from './path-resolver.mjs';
+import { withPipelineLock } from './pipeline-lock.mjs';
+import { atomicWriteFile, buildTitleFilter, loadBlacklist, findBlacklistEntry } from './scan.mjs';
+import { canonicalLinkedInUrl } from './scan-linkedin.mjs';
+import { isMainModule } from './lib/is-main-module.mjs';
+import { autoEvaluateMatches } from './lib/job-alert-auto-eval.mjs';
+import { selectProfileMatches } from './lib/job-alert-fit.mjs';
+import { reportPipelineHealth } from './lib/job-alert-health.mjs';
+
+const CODE_ROOT = dirname(fileURLToPath(import.meta.url));
+const executeFile = promisify(execFile);
+const SCANS = {
+  getonboard: ['scan.mjs', '--since', '1'],
+  linkedin: ['scan-linkedin.mjs', '--hours', '24'],
+};
+const MAIL_SCRIPT = `
+on run argv
+  set senderAddress to item 1 of argv
+  set recipientAddress to item 2 of argv
+  set subjectText to item 3 of argv
+  set bodyText to read (POSIX file (item 4 of argv)) as «class utf8»
+  with timeout of 45 seconds
+    tell application "Mail"
+      set accountFound to false
+      repeat with mailAccount in accounts
+        if (enabled of mailAccount) and ((email addresses of mailAccount) contains senderAddress) then
+          set accountFound to true
+          exit repeat
+        end if
+      end repeat
+      if not accountFound then error "La cuenta remitente no está habilitada en Mail."
+      set outgoingMessage to make new outgoing message with properties {sender:senderAddress, subject:subjectText, content:bodyText, visible:false}
+      tell outgoingMessage
+        make new to recipient at end of to recipients with properties {address:recipientAddress}
+      end tell
+      if not (send outgoingMessage) then error "Mail no aceptó el envío."
+      return "accepted"
+    end tell
+  end timeout
+end run
+`;
+
+function pathsFor(root) {
+  return {
+    pipeline: resolve(root, process.env.CAREER_OPS_PIPELINE || 'data/pipeline.md'),
+    state: join(root, 'data/job-email-alerts.json'),
+  };
+}
+
+function canonicalUrl(value) {
+  let url;
+  try { url = new URL(value); } catch { throw new Error('La oferta contiene una URL inválida'); }
+  if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) {
+    throw new Error('La oferta debe tener una URL pública HTTP o HTTPS');
+  }
+  if (url.hostname === 'linkedin.com' || url.hostname.endsWith('.linkedin.com')) {
+    return canonicalLinkedInUrl(value);
+  }
+  url.hash = '';
+  return url.href;
+}
+
+export function parseAlertOffers(text, { includeProcessed = false } = {}) {
+  const offers = new Map();
+  for (const line of String(text).split(/\r?\n/)) {
+    const match = line.match(/^- \[([ x!])\] (.+)$/);
+    if (!match || (!includeProcessed && match[1] !== ' ')) continue;
+    const cells = match[2].split('|').map((cell) => cell.trim());
+    const index = cells.findIndex((cell) => /^https?:\/\/\S+$/.test(cell));
+    if (index < 0) continue;
+    const url = canonicalUrl(cells[index]);
+    const location = cells[index + 3] || '';
+    offers.set(url, {
+      url,
+      company: cells[index + 1] || 'Empresa por confirmar',
+      title: cells[index + 2] || 'Cargo por confirmar',
+      location: /^\w+:\s/.test(location) ? '' : location,
+    });
+  }
+  return [...offers.values()];
+}
+
+// When each offer was published (board date, day precision only) and when
+// career-ops first detected it (LinkedIn ledger timestamp, else scan-history day).
+export function offerDates(root, pipelineText) {
+  const posted = new Map();
+  const detected = new Map();
+  const key = (url) => { try { return canonicalUrl(url); } catch { return null; } };
+  const isDate = (value) => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}/.test(value);
+  for (const line of String(pipelineText).split(/\r?\n/)) {
+    const url = key(line.match(/^- \[[ x!]\] (https?:\/\/\S+)/)?.[1] ?? '');
+    const date = line.match(/\|\s*posted:\s*(\d{4}-\d{2}-\d{2})/)?.[1];
+    if (url && date) posted.set(url, date);
+  }
+  const ledger = join(root, 'data/linkedin-jobs.jsonl');
+  if (existsSync(ledger)) {
+    for (const line of readFileSync(ledger, 'utf8').split('\n')) {
+      let job;
+      try { job = JSON.parse(line); } catch { continue; }
+      const url = key(job.url);
+      if (!url) continue;
+      if (isDate(job.published_date)) posted.set(url, job.published_date.slice(0, 10));
+      if (isDate(job.first_seen_at)) detected.set(url, job.first_seen_at);
+    }
+  }
+  const history = join(root, 'data/scan-history.tsv');
+  if (existsSync(history)) {
+    const [header, ...rows] = readFileSync(history, 'utf8').split('\n');
+    const columns = header.split('\t');
+    const at = (name) => columns.indexOf(name);
+    for (const row of rows) {
+      const cells = row.split('\t');
+      const url = key(cells[at('url')] ?? '');
+      if (!url) continue;
+      if (isDate(cells[at('posted_at')]) && !posted.has(url)) posted.set(url, cells[at('posted_at')].slice(0, 10));
+      if (isDate(cells[at('first_seen')]) && !detected.has(url)) detected.set(url, cells[at('first_seen')].slice(0, 10));
+    }
+  }
+  return { posted, detected };
+}
+
+function santiagoDay(date) {
+  return date.toLocaleDateString('en-CA', { timeZone: 'America/Santiago' });
+}
+
+// First-detection timestamp for an offer that has none recorded yet. A
+// day-only history date before today means an old backlog entry (midnight
+// UTC of that day); anything else was found by the scan that just ran.
+export function initialStamp(detected, now) {
+  if (!detected) return now.toISOString();
+  if (detected.length > 10) return detected;
+  return detected < now.toISOString().slice(0, 10) ? `${detected}T00:00:00.000Z` : now.toISOString();
+}
+
+// Fresh = detected within maxHours and, when the board reports a posting day,
+// published today or yesterday (Santiago time): boards only give the day.
+export function isFresh({ stamp, posted }, maxHours, now) {
+  if (now.getTime() - Date.parse(stamp) > maxHours * 3_600_000) return false;
+  if (!posted) return true;
+  const yesterday = santiagoDay(new Date(now.getTime() - 86_400_000));
+  return posted >= yesterday;
+}
+
+export function buildAlertMessage(offers) {
+  const recommended = offers.filter((offer) => !offer.review_reason);
+  const review = offers.filter((offer) => offer.review_reason);
+  const blocks = (items) => items.map((offer, index) => [
+    `${index + 1}. ${offer.title}`,
+    `Empresa: ${offer.company}`,
+    ...(offer.location ? [`Ubicación: ${offer.location}`] : []),
+    ...(offer.fit_reason ? [`Por qué encaja: ${offer.fit_reason}`] : []),
+    ...(offer.fit_warnings?.length ? [`Por confirmar: ${offer.fit_warnings.join('; ')}`] : []),
+    ...(offer.review_reason ? [`Motivo de revisión: ${offer.review_reason}`] : []),
+    offer.url,
+  ].join('\n'));
+  return {
+    subject: review.length
+      ? recommended.length
+        ? `career-ops: ${recommended.length} ${recommended.length === 1 ? 'recomendada' : 'recomendadas'} y ${review.length} por revisar`
+        : `career-ops: ${review.length} ${review.length === 1 ? 'oferta para revisar manualmente' : 'ofertas para revisar manualmente'}`
+      : `career-ops: ${offers.length} ${offers.length === 1 ? 'oferta nueva' : 'ofertas nuevas'}`,
+    body: [
+      ...(recommended.length ? [
+        recommended.every((offer) => offer.fit_reason)
+          ? 'Ofertas recomendadas\n\nEstas ofertas coinciden con tu perfil de career-ops después de revisar sus descripciones. Las condiciones pendientes aparecen en cada caso. La vigencia debe confirmarse antes de postular.'
+          : 'Estas ofertas nuevas pasaron los filtros configurados. Todavía no se ha evaluado su encaje detallado.',
+        ...blocks(recommended),
+      ] : []),
+      ...(review.length ? [
+        `Necesitan tu revisión\n\nTienes ${review.length} ${review.length === 1 ? 'oferta para revisar manualmente' : 'ofertas para revisar manualmente'}. No se pudo confirmar su encaje con tu perfil.`,
+        ...blocks(review),
+      ] : []),
+      'Para revisarlas a fondo y preparar una postulación, pide "revisa las ofertas nuevas" en career-ops. Las postulaciones requieren tu revisión.',
+    ].join('\n\n'),
+  };
+}
+
+function readSettings(root) {
+  const profile = load(readFileSync(join(root, 'config/profile.yml'), 'utf8'));
+  const settings = profile?.job_alerts;
+  if (!settings || settings.transport !== 'macos-mail') throw new Error('Configura job_alerts en config/profile.yml');
+  for (const key of ['recipient', 'sender']) {
+    if (typeof settings[key] !== 'string' || !/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(settings[key])) {
+      throw new Error(`job_alerts.${key} debe contener una dirección válida`);
+    }
+  }
+  return settings;
+}
+
+function readState(file) {
+  if (!existsSync(file)) throw new Error('Inicializa las alertas con node scan-and-notify.mjs --init');
+  const state = JSON.parse(readFileSync(file, 'utf8'));
+  if (state.version !== 1 || !Array.isArray(state.seen_urls) || !state.seen_urls.every((url) => typeof url === 'string')) {
+    throw new Error('El registro de alertas no tiene un formato válido');
+  }
+  if (state.review_notified_urls !== undefined && (!Array.isArray(state.review_notified_urls)
+      || !state.review_notified_urls.every((url) => typeof url === 'string'))) {
+    throw new Error('El registro de avisos de revisión no tiene un formato válido');
+  }
+  return state;
+}
+
+export async function initializeAlerts({ root = getCareerOpsRoot() } = {}) {
+  const paths = pathsFor(root);
+  await withPipelineLock(paths.state, async () => {
+    if (existsSync(paths.state)) return;
+    const text = existsSync(paths.pipeline) ? readFileSync(paths.pipeline, 'utf8') : '';
+    atomicWriteFile(paths.state, `${JSON.stringify({
+      version: 1,
+      initialized_at: new Date().toISOString(),
+      seen_urls: parseAlertOffers(text, { includeProcessed: true }).map((offer) => offer.url),
+    }, null, 2)}\n`);
+  });
+}
+
+export async function sendMailMessage(settings, message) {
+  const directory = mkdtempSync(join(tmpdir(), 'career-ops-mail-'));
+  const bodyPath = join(directory, 'body.txt');
+  try {
+    writeFileSync(bodyPath, message.body, { mode: 0o600 });
+    const result = await executeFile('/usr/bin/osascript', [
+      '-e', MAIL_SCRIPT, settings.sender, settings.recipient, message.subject, bodyPath,
+    ], { timeout: 60_000, maxBuffer: 128 * 1024 });
+    if (result.stdout.trim() !== 'accepted') throw new Error('Mail no confirmó la aceptación del correo');
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+export async function notifyNewOffers({
+  root = getCareerOpsRoot(),
+  send = sendMailMessage,
+  preview = false,
+  selectMatches = selectProfileMatches,
+  now = () => new Date(),
+} = {}) {
+  const settings = readSettings(root);
+  if (!settings.enabled) return { count: 0, disabled: true };
+  const portalsPath = resolve(root, process.env.CAREER_OPS_PORTALS || 'portals.yml');
+  const portals = existsSync(portalsPath) ? load(readFileSync(portalsPath, 'utf8')) : {};
+  const titleMatches = buildTitleFilter(portals?.title_filter);
+  const blacklist = loadBlacklist(join(root, 'data/blacklist.md'));
+  const paths = pathsFor(root);
+  return withPipelineLock(paths.state, async () => {
+    const state = readState(paths.state);
+    const seen = new Set(state.seen_urls);
+    const reviewNotified = new Set(state.review_notified_urls ?? []);
+    const text = existsSync(paths.pipeline) ? readFileSync(paths.pipeline, 'utf8') : '';
+    const maxHours = settings.max_offer_age_hours;
+    if (maxHours !== undefined && (!Number.isInteger(maxHours) || maxHours < 1)) throw new Error('job_alerts.max_offer_age_hours debe ser un entero positivo');
+    const pending = parseAlertOffers(text);
+    let fresh = () => true;
+    let stamps = null;
+    let postedDays = new Map();
+    if (maxHours) {
+      const current = now();
+      const { posted, detected } = offerDates(root, text);
+      postedDays = posted;
+      stamps = {};
+      for (const offer of pending) stamps[offer.url] = state.first_seen_at?.[offer.url] ?? initialStamp(detected.get(offer.url), current);
+      state.first_seen_at = stamps;
+      if (!preview) atomicWriteFile(paths.state, `${JSON.stringify(state, null, 2)}\n`);
+      fresh = (offer) => isFresh({ stamp: stamps[offer.url], posted: posted.get(offer.url) }, maxHours, current);
+    }
+    let offers = pending.filter((offer) => !seen.has(offer.url)
+      && titleMatches(offer.title) && !findBlacklistEntry(blacklist, offer.company, offer.url) && fresh(offer));
+    // Newest first: the per-pass evaluation budget goes to the offers just detected,
+    // and they lead the email.
+    if (stamps) offers.sort((a, b) => Date.parse(stamps[b.url]) - Date.parse(stamps[a.url]));
+    if (settings.require_profile_fit && offers.length) offers = await selectMatches(offers, { root, settings });
+    offers = offers.filter((offer) => !offer.review_reason || !reviewNotified.has(offer.url));
+    if (offers.length === 0) return { count: 0 };
+    const message = buildAlertMessage(offers);
+    if (preview) return { count: offers.length, message };
+    await send(settings, message);
+    atomicWriteFile(paths.state, `${JSON.stringify({
+      ...state,
+      last_sent_at: new Date().toISOString(),
+      seen_urls: [...seen, ...offers.filter((offer) => !offer.review_reason).map((offer) => offer.url)],
+      review_notified_urls: [...reviewNotified, ...offers.filter((offer) => offer.review_reason).map((offer) => offer.url)],
+    }, null, 2)}\n`);
+    // The offers the evaluator confirmed as a match go on to a full evaluation.
+    const matches = offers.filter((offer) => offer.fit_reason && !offer.review_reason)
+      .map((offer) => ({ ...offer, posted: postedDays.get(offer.url) }));
+    return { count: offers.length, matches };
+  }, { timeoutMs: settings.require_profile_fit ? 20 * 60_000 : 60_000, maxWaitMs: settings.require_profile_fit ? 30 * 60_000 : 120_000 });
+}
+
+// With the lid closed the Mac wakes for a few seconds every few minutes. A pass
+// started then has its requests and evaluations cut by the next sleep, so it is
+// skipped: the next pass with the machine awake picks everything up. A closed lid
+// with an external display in use keeps the graphics on and is not asleep.
+export async function machineAsleep(run = executeFile) {
+  try {
+    const [state, lid] = await Promise.all([
+      run('/usr/bin/pmset', ['-g', 'systemstate'], { timeout: 5000 }),
+      run('/usr/sbin/ioreg', ['-r', '-k', 'AppleClamshellState', '-d', '4'], { timeout: 5000 }),
+    ]);
+    return /Current System Capabilities are:/.test(state.stdout) && !/\bGraphics\b/.test(state.stdout)
+      && /"AppleClamshellState" = Yes/.test(lid.stdout);
+  } catch {
+    return false;
+  }
+}
+
+// Keeps the Mac from idle-sleeping while this pass runs; it ends with the pass.
+function stayAwakeDuringPass() {
+  try {
+    const child = spawn('/usr/bin/caffeinate', ['-i', '-w', String(process.pid)], { stdio: 'ignore' });
+    child.once('error', () => {});
+    child.unref();
+  } catch {
+    // Without caffeinate the pass runs as before.
+  }
+}
+
+async function runScan(source) {
+  const [script, ...args] = SCANS[source];
+  await new Promise((resolvePromise, reject) => {
+    const child = spawn(process.execPath, [join(CODE_ROOT, script), ...args], {
+      cwd: CODE_ROOT,
+      stdio: 'inherit',
+    });
+    child.once('error', reject);
+    child.once('exit', (code, signal) => {
+      if (code === 0) resolvePromise();
+      else reject(new Error(`El escaneo ${source} terminó con ${signal || code}; las alertas pendientes se procesaron igual.`));
+    });
+  });
+}
+
+// A failed scan does not hold back alerts for offers that earlier runs already
+// queued. The scan error is still reported once the alerts are out.
+// The pass then reports on its own health, so a pipeline that keeps failing
+// reaches the inbox instead of only the log. Last, with the alert already sent,
+// the matches get their full evaluation.
+export async function scanThenNotify(source, {
+  scan = runScan, notify = notifyNewOffers, health = reportPipelineHealth, autoEvaluate = autoEvaluateMatches,
+  root = getCareerOpsRoot(), now = () => new Date(),
+} = {}) {
+  const since = now();
+  let scanError = null;
+  try { await scan(source); } catch (error) { scanError = error; }
+  let result;
+  let notifyError = null;
+  try { result = await notify({ root }); } catch (error) { notifyError = error; }
+  try {
+    await health({ root, source, scanError, since, settings: readSettings(root), send: sendMailMessage });
+  } catch (error) {
+    console.error(`Aviso: no se pudo revisar la salud de las alertas: ${error.message}`);
+  }
+  try {
+    const evaluation = await autoEvaluate({ root, matches: result?.matches, settings: readSettings(root), send: sendMailMessage });
+    if (evaluation.busy) console.log('Evaluación automática: otra corrida está evaluando; las ofertas quedaron en cola.');
+    else if (!evaluation.disabled) console.log(`Evaluación automática: ${evaluation.evaluated} listas, ${evaluation.failed} fallidas.`);
+  } catch (error) {
+    console.error(`Aviso: la evaluación automática falló: ${error.message}`);
+  }
+  if (notifyError) throw notifyError;
+  return { ...result, scanError };
+}
+
+async function main(argv) {
+  if (argv.length !== 1 || !['getonboard', 'linkedin', '--init', '--preview', '--test-email'].includes(argv[0])) {
+    throw new Error('Uso: node scan-and-notify.mjs getonboard|linkedin|--init|--preview|--test-email');
+  }
+  const root = getCareerOpsRoot();
+  if (argv[0] === '--init') {
+    await initializeAlerts({ root });
+    console.log('Registro de alertas inicializado. Las ofertas existentes no se enviarán de nuevo.');
+    return;
+  }
+  if (argv[0] === '--test-email') {
+    await sendMailMessage(readSettings(root), {
+      subject: 'career-ops: prueba de alertas de ofertas',
+      body: 'Este es un email de prueba de career-ops. Las alertas avisarán cuando los escaneos de Get on Board o LinkedIn encuentren ofertas nuevas que pasen los filtros. Get on Board se escanea a las 10:00, 15:00, 19:00 y 23:00 de Santiago de Chile. LinkedIn se revisa cada media hora y cada búsqueda se repite como máximo cada cuatro horas. No se envían postulaciones automáticamente.',
+    });
+    console.log('Mail aceptó el email de prueba.');
+    return;
+  }
+  if (SCANS[argv[0]]) {
+    if (await machineAsleep()) {
+      console.log('Equipo en reposo con la tapa cerrada: se omite esta pasada.');
+      return;
+    }
+    stayAwakeDuringPass();
+  }
+  const result = SCANS[argv[0]]
+    ? await scanThenNotify(argv[0], { root })
+    : await notifyNewOffers({ root, preview: true });
+  if (result.message) console.log(JSON.stringify(result.message, null, 2));
+  console.log(`Alertas: ${result.count} ofertas${result.disabled ? ' (deshabilitadas)' : ''}.`);
+  if (result.scanError) throw result.scanError;
+}
+
+if (isMainModule(import.meta.url)) {
+  main(process.argv.slice(2)).catch((error) => {
+    console.error(`Error de alertas: ${error.stderr?.trim() || error.message}`);
+    process.exitCode = 1;
+  });
+}

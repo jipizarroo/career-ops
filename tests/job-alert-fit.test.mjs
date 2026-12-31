@@ -180,3 +180,37 @@ test('a rate limit that clears on the retry lets the offer through in the same p
   assert.deepEqual(selected.map((item) => item.url), [offer.url]);
 });
 
+test('a quote from the offer title, company or location counts as evidence, and an invented one still fails', (t) => {
+  const context = loadFitContext(fixture(t));
+  const listed = { ...offer, location: 'Santiago de Chile, RM, Chile' };
+  const quoted = verdict();
+  quoted.checks.location = { status: 'pass', reason: 'Santiago', job_quote: 'Santiago de Chile, RM, Chile', profile_quote: 'Chile' };
+  assert.throws(() => validateFitVerdict(quoted, jd, context), /Cita de la oferta no verificable: location/);
+  assert.equal(validateFitVerdict(quoted, jd, context, listed).verdict, 'match');
+  quoted.checks.location.job_quote = 'Valparaíso, Chile';
+  assert.throws(() => validateFitVerdict(quoted, jd, context, listed), /no verificable/);
+});
+
+test('a board that gives the location only as an offer field still gets its verdict', async (t) => {
+  const root = fixture(t);
+  const listed = { ...offer, location: 'Santiago de Chile, RM, Chile' };
+  const quoted = verdict();
+  quoted.checks.location = { status: 'pass', reason: 'Santiago', job_quote: 'Santiago de Chile, RM, Chile', profile_quote: 'Chile' };
+  const selected = await selectProfileMatches([listed], { root, settings: {}, fetchDescription: async () => jd, evaluate: async () => quoted });
+  assert.deepEqual(selected.map((item) => item.url), [listed.url]);
+  assert.equal(JSON.parse(readFileSync(join(root, 'data/job-alert-fit.json'))).entries[listed.url].retryable, undefined);
+});
+
+test('verdicts older than thirty days leave the cache the next time it is written', async (t) => {
+  const root = fixture(t);
+  let clock = Date.parse('2026-11-01T10:00:00Z');
+  const options = { root, settings: {}, now: () => new Date(clock), fetchDescription: async (item) => ({ ...jd, source_url: item.url }), evaluate: async () => verdict() };
+  const old = { ...offer, url: `${offer.url}7` };
+  await selectProfileMatches([old], options);
+  clock += 29 * 86_400_000;
+  await selectProfileMatches([offer], options);
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(join(root, 'data/job-alert-fit.json'))).entries).sort(), [offer.url, old.url].sort());
+  clock += 2 * 86_400_000;
+  await selectProfileMatches([{ ...offer, url: `${offer.url}8` }], options);
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(join(root, 'data/job-alert-fit.json'))).entries).sort(), [offer.url, `${offer.url}8`].sort());
+});

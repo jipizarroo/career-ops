@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { buildAlertMessage, initializeAlerts, notifyNewOffers, parseAlertOffers, scanThenNotify, machineAsleep } from '../scan-and-notify.mjs';
+import { buildAlertMessage, initializeAlerts, notifyNewOffers, parseAlertOffers, prunePending, scanThenNotify, machineAsleep } from '../scan-and-notify.mjs';
 
 function fixture(t, { enabled = true } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'career-ops-alert-test-'));
@@ -370,4 +370,97 @@ test('a pass is skipped only with the lid closed and the graphics off', async ()
   assert.equal(await machine('CPU Graphics Audio Network', 'Yes'), false);
   assert.equal(await machine('CPU Network', 'No'), false);
   assert.equal(await machineAsleep(async () => { throw new Error('pmset no disponible'); }), false);
+});
+
+// An alert state and a fit cache as a few days of passes leave them: one entry per
+// offer, [url, hours since detection, cached verdict].
+function aged(f, now, rows) {
+  const state = JSON.parse(readFileSync(f.state));
+  state.first_seen_at = Object.fromEntries(rows.map(([url, hours]) => [url, new Date(now.getTime() - hours * 3_600_000).toISOString()]));
+  writeFileSync(f.state, JSON.stringify(state));
+  const entries = Object.fromEntries(rows.filter(([, , verdict]) => verdict).map(([url, , verdict]) => [url, {
+    verdict: verdict === 'failed' ? 'needs_review' : verdict, ...(verdict === 'failed' ? { retryable: true } : {}), reason: 'x', checked_at: now.toISOString(),
+  }]));
+  writeFileSync(join(f.root, 'data/job-alert-fit.json'), JSON.stringify({ version: 1, entries }));
+}
+
+test('an offer whose evaluation failed stays in play for three days, past the freshness window', async (t) => {
+  const f = fixture(t);
+  const profile = join(f.root, 'config/profile.yml');
+  writeFileSync(profile, readFileSync(profile, 'utf8') + '  require_profile_fit: true\n  max_offer_age_hours: 24\n');
+  await initializeAlerts({ root: f.root });
+  const third = '- [ ] https://jobs.example.com/three | Acme | Frontend Developer | Chile';
+  writeFileSync(f.pipeline, `${first}\n${second}\n${third}\n`);
+  const now = new Date('2026-12-31T18:00:00.000Z');
+  aged(f, now, [
+    ['https://www.linkedin.com/jobs/view/123456', 30, 'failed'],
+    ['https://www.getonbrd.com/jobs/programming/full-stack-acme', 30, 'needs_review'],
+    ['https://jobs.example.com/three', 80, 'failed'],
+  ]);
+  let asked = [];
+  await notifyNewOffers({
+    root: f.root, now: () => now, send: async () => {},
+    selectMatches: async (offers) => { asked = offers.map((offer) => offer.company); return []; },
+  });
+  assert.deepEqual(asked, ['Company A']);
+});
+
+test('pending rows the alerts will not act on again move to processed with the reason', async (t) => {
+  const f = fixture(t);
+  const profile = join(f.root, 'config/profile.yml');
+  writeFileSync(profile, readFileSync(profile, 'utf8') + '  require_profile_fit: true\n  max_offer_age_hours: 24\n');
+  await initializeAlerts({ root: f.root });
+  const row = (slug, company) => `- [ ] https://jobs.example.com/${slug} | ${company} | Frontend Developer | Chile`;
+  const rows = ['rejected', 'fresh-reject', 'match', 'old-review', 'review', 'old-failed', 'owed', 'unstamped'].map((slug) => row(slug, slug));
+  writeFileSync(f.pipeline, `# Pipeline\n\n## Pending\n\n${rows.join('\n')}\n\n## Processed\n\n- [x] https://jobs.example.com/done | Done | Role | skipped: antes\n`);
+  const now = new Date('2026-12-31T18:00:00.000Z');
+  const url = (slug) => `https://jobs.example.com/${slug}`;
+  aged(f, now, [
+    [url('rejected'), 30, 'reject'], [url('fresh-reject'), 5, 'reject'], [url('match'), 24 * 40, 'match'],
+    [url('old-review'), 24 * 31, 'needs_review'], [url('review'), 24 * 10, 'needs_review'],
+    [url('old-failed'), 24 * 31, 'failed'], [url('owed'), 30, 'failed'],
+  ]);
+  const before = readFileSync(f.pipeline, 'utf8');
+  assert.deepEqual(await prunePending({ root: f.root, now: () => now }), { moved: 0, disabled: true });
+  writeFileSync(profile, readFileSync(profile, 'utf8') + '  prune_pending:\n    enabled: true\n');
+  assert.equal((await prunePending({ root: f.root, now: () => now, dryRun: true })).moved, 3);
+  assert.equal(readFileSync(f.pipeline, 'utf8'), before);
+  assert.equal((await prunePending({ root: f.root, now: () => now })).moved, 3);
+  const [pending, processed] = readFileSync(f.pipeline, 'utf8').split('## Processed');
+  for (const slug of ['fresh-reject', 'match', 'review', 'owed', 'unstamped']) assert.ok(pending.includes(`${row(slug, slug)}\n`), slug);
+  for (const slug of ['rejected', 'old-review', 'old-failed']) assert.ok(!pending.includes(url(slug)), slug);
+  assert.match(processed, /- \[x\] https:\/\/jobs\.example\.com\/rejected \| rejected \| Frontend Developer \| Chile \| skipped: no calza con el perfil\n/);
+  assert.match(processed, /old-review \| Frontend Developer \| Chile \| skipped: sin gestión en 30 días\n/);
+  assert.match(processed, /old-failed .* skipped: sin gestión en 30 días\n/);
+  assert.match(processed, /skipped: antes\n$/);
+  assert.equal(parseAlertOffers(readFileSync(f.pipeline, 'utf8')).length, 5);
+  assert.equal((await prunePending({ root: f.root, now: () => now })).moved, 0);
+});
+
+test('a pass tidies the pending rows, and a failure there cannot break it', async (t) => {
+  const f = fixture(t);
+  await initializeAlerts({ root: f.root });
+  const pruned = [];
+  const options = { root: f.root, scan: async () => {}, notify: async () => ({ count: 0 }), health: async () => {}, autoEvaluate: async () => ({ disabled: true }) };
+  await scanThenNotify('linkedin', { ...options, prune: async (input) => { pruned.push(input.root); return { moved: 2 }; } });
+  assert.deepEqual(pruned, [f.root]);
+  const result = await scanThenNotify('linkedin', { ...options, prune: async () => { throw new Error('pipeline ocupado'); } });
+  assert.equal(result.count, 0);
+});
+
+test('rows that leave the pending section do not leave their blank separators piled up', async (t) => {
+  const f = fixture(t);
+  const profile = join(f.root, 'config/profile.yml');
+  writeFileSync(profile, readFileSync(profile, 'utf8') + '  require_profile_fit: true\n  max_offer_age_hours: 24\n  prune_pending:\n    enabled: true\n');
+  await initializeAlerts({ root: f.root });
+  const url = (slug) => `https://jobs.example.com/${slug}`;
+  const row = (slug) => `- [ ] ${url(slug)} | Acme | Frontend Developer | Chile`;
+  writeFileSync(f.pipeline, `# Pipeline\n\n## Pending\n\n${row('keep')}\n\n${row('gone')}\n\n${row('gone-too')}\n\n${row('stay')}\n\n## Processed\n`);
+  const now = new Date('2026-12-31T18:00:00.000Z');
+  aged(f, now, [[url('keep'), 30, 'needs_review'], [url('gone'), 30, 'reject'], [url('gone-too'), 30, 'reject'], [url('stay'), 30, 'needs_review']]);
+  assert.equal((await prunePending({ root: f.root, now: () => now })).moved, 2);
+  assert.equal(readFileSync(f.pipeline, 'utf8'), [
+    '# Pipeline', '', '## Pending', '', row('keep'), '', row('stay'), '', '## Processed', '',
+    `${row('gone').replace('[ ]', '[x]')} | skipped: no calza con el perfil`, `${row('gone-too').replace('[ ]', '[x]')} | skipped: no calza con el perfil`, '',
+  ].join('\n'));
 });

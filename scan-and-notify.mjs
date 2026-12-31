@@ -7,14 +7,15 @@ import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { load } from 'js-yaml';
-import { getCareerOpsRoot } from './path-resolver.mjs';
+import { getCareerOpsRoot, getProfilePath } from './path-resolver.mjs';
 import { withPipelineLock } from './pipeline-lock.mjs';
 import { atomicWriteFile, buildTitleFilter, loadBlacklist, findBlacklistEntry } from './scan.mjs';
 import { canonicalLinkedInUrl } from './scan-linkedin.mjs';
 import { isMainModule } from './lib/is-main-module.mjs';
 import { autoEvaluateMatches } from './lib/job-alert-auto-eval.mjs';
-import { selectProfileMatches } from './lib/job-alert-fit.mjs';
+import { fitVerdicts, selectProfileMatches } from './lib/job-alert-fit.mjs';
 import { reportPipelineHealth } from './lib/job-alert-health.mjs';
+import { processedHeadingFor, sectionKind } from './lib/pipeline-sections.mjs';
 
 const CODE_ROOT = dirname(fileURLToPath(import.meta.url));
 const executeFile = promisify(execFile);
@@ -150,6 +151,11 @@ export function isFresh({ stamp, posted }, maxHours, now) {
   return posted >= yesterday;
 }
 
+// An offer whose description or evaluation failed was never judged. It stays in play
+// this long after its detection, past the freshness window, so an evaluator that was
+// down for a night does not silently cost the offers found meanwhile.
+const RETRY_GRACE_HOURS = 72;
+
 export function buildAlertMessage(offers) {
   const recommended = offers.filter((offer) => !offer.review_reason);
   const review = offers.filter((offer) => offer.review_reason);
@@ -185,7 +191,7 @@ export function buildAlertMessage(offers) {
 }
 
 function readSettings(root) {
-  const profile = load(readFileSync(join(root, 'config/profile.yml'), 'utf8'));
+  const profile = load(readFileSync(getProfilePath(root), 'utf8'));
   const settings = profile?.job_alerts;
   if (!settings || settings.transport !== 'macos-mail') throw new Error('Configura job_alerts en config/profile.yml');
   for (const key of ['recipient', 'sender']) {
@@ -259,6 +265,7 @@ export async function notifyNewOffers({
     if (maxHours !== undefined && (!Number.isInteger(maxHours) || maxHours < 1)) throw new Error('job_alerts.max_offer_age_hours debe ser un entero positivo');
     const pending = parseAlertOffers(text);
     let fresh = () => true;
+    let owed = () => false;
     let stamps = null;
     let postedDays = new Map();
     if (maxHours) {
@@ -270,9 +277,14 @@ export async function notifyNewOffers({
       state.first_seen_at = stamps;
       if (!preview) atomicWriteFile(paths.state, `${JSON.stringify(state, null, 2)}\n`);
       fresh = (offer) => isFresh({ stamp: stamps[offer.url], posted: posted.get(offer.url) }, maxHours, current);
+      if (settings.require_profile_fit) {
+        const verdicts = fitVerdicts(root);
+        owed = (offer) => verdicts.get(offer.url)?.retryable === true
+          && current.getTime() - Date.parse(stamps[offer.url]) <= RETRY_GRACE_HOURS * 3_600_000;
+      }
     }
     let offers = pending.filter((offer) => !seen.has(offer.url)
-      && titleMatches(offer.title) && !findBlacklistEntry(blacklist, offer.company, offer.url) && fresh(offer));
+      && titleMatches(offer.title) && !findBlacklistEntry(blacklist, offer.company, offer.url) && (fresh(offer) || owed(offer)));
     // Newest first: the per-pass evaluation budget goes to the offers just detected,
     // and they lead the email.
     if (stamps) offers.sort((a, b) => Date.parse(stamps[b.url]) - Date.parse(stamps[a.url]));
@@ -293,6 +305,77 @@ export async function notifyNewOffers({
       .map((offer) => ({ ...offer, posted: postedDays.get(offer.url) }));
     return { count: offers.length, matches };
   }, { timeoutMs: settings.require_profile_fit ? 20 * 60_000 : 60_000, maxWaitMs: settings.require_profile_fit ? 30 * 60_000 : 120_000 });
+}
+
+// Pending rows the alerts will never act on again move to "Processed" with the
+// reason, so "Pending" holds the offers still in play instead of every posting
+// ever scanned. Two kinds of row go: one the profile fit rejected, once it is out
+// of the alert window, and one detected more than `max_age_days` ago. A match
+// stays, and so does an offer still owed an evaluation. Opt-in through
+// job_alerts.prune_pending in config/profile.yml.
+export async function prunePending({ root = getCareerOpsRoot(), now = () => new Date(), dryRun = false } = {}) {
+  const settings = readSettings(root);
+  const rule = settings.prune_pending;
+  if (!rule?.enabled) return { moved: 0, disabled: true };
+  const maxAgeDays = rule.max_age_days ?? 30;
+  if (!Number.isInteger(maxAgeDays) || maxAgeDays < 1) throw new Error('job_alerts.prune_pending.max_age_days debe ser un entero positivo');
+  const windowHours = settings.max_offer_age_hours ?? 24;
+  const paths = pathsFor(root);
+  if (!existsSync(paths.pipeline) || !existsSync(paths.state)) return { moved: 0 };
+  const stamps = readState(paths.state).first_seen_at ?? {};
+  const verdicts = fitVerdicts(root);
+  return withPipelineLock(paths.pipeline, async () => {
+    const lines = readFileSync(paths.pipeline, 'utf8').split('\n');
+    const current = now().getTime();
+    const kept = [];
+    const moved = [];
+    let section = null;
+    let pendingHeading = null;
+    let processedAt = -1;
+    let blanks = 0;
+    for (const line of lines) {
+      const kind = line.startsWith('## ') ? sectionKind(line) : undefined;
+      if (kind !== undefined) {
+        section = kind;
+        if (kind === 'pending') pendingHeading ??= line;
+        if (kind === 'processed' && processedAt < 0) processedAt = kept.length;
+      }
+      const reason = section === 'pending' ? pruneReason(line, { stamps, verdicts, current, windowHours, maxAgeDays }) : null;
+      if (reason) moved.push(`${line.replace(/^- \[ \]/, '- [x]').trimEnd()} | skipped: ${reason}`);
+      // The rows that left would otherwise leave their blank separators piled up.
+      else if (section === 'pending' && line.trim() === '' && kept.at(-1)?.trim() === '') blanks += 1;
+      else kept.push(line);
+    }
+    if (dryRun || (moved.length === 0 && blanks === 0)) return { moved: moved.length, lines: moved };
+    if (moved.length === 0) {
+      // Only blank lines to tidy.
+    } else if (processedAt < 0) {
+      while (kept.length && kept.at(-1) === '') kept.pop();
+      kept.push('', processedHeadingFor(pendingHeading ?? '## Pending'), '', ...moved, '');
+    } else {
+      const after = kept[processedAt + 1] === '' ? processedAt + 2 : processedAt + 1;
+      kept.splice(after, 0, ...moved);
+      if (kept.at(-1) !== '') kept.push('');
+    }
+    atomicWriteFile(paths.pipeline, kept.join('\n'));
+    return { moved: moved.length, lines: moved };
+  });
+}
+
+function pruneReason(line, { stamps, verdicts, current, windowHours, maxAgeDays }) {
+  const cell = line.match(/^- \[ \] (https?:\/\/\S+)/)?.[1];
+  if (!cell) return null;
+  let url;
+  try { url = canonicalUrl(cell); } catch { return null; }
+  // A row the alert pass has not stamped yet (just scanned, or added by hand) is left alone.
+  const age = current - Date.parse(stamps[url]);
+  if (!Number.isFinite(age)) return null;
+  const verdict = verdicts.get(url);
+  if (verdict?.verdict === 'match') return null;
+  if (verdict?.retryable && age <= RETRY_GRACE_HOURS * 3_600_000) return null;
+  if (age > maxAgeDays * 86_400_000) return `sin gestión en ${maxAgeDays} días`;
+  if (verdict?.verdict === 'reject' && age > windowHours * 3_600_000) return 'no calza con el perfil';
+  return null;
 }
 
 // With the lid closed the Mac wakes for a few seconds every few minutes. A pass
@@ -345,7 +428,7 @@ async function runScan(source) {
 // the matches get their full evaluation.
 export async function scanThenNotify(source, {
   scan = runScan, notify = notifyNewOffers, health = reportPipelineHealth, autoEvaluate = autoEvaluateMatches,
-  root = getCareerOpsRoot(), now = () => new Date(),
+  prune = prunePending, root = getCareerOpsRoot(), now = () => new Date(),
 } = {}) {
   const since = now();
   let scanError = null;
@@ -359,6 +442,12 @@ export async function scanThenNotify(source, {
     console.error(`Aviso: no se pudo revisar la salud de las alertas: ${error.message}`);
   }
   try {
+    const pruned = await prune({ root });
+    if (pruned.moved) console.log(`Pendientes: ${pruned.moved} ofertas sin gestión pasaron a procesadas.`);
+  } catch (error) {
+    console.error(`Aviso: no se pudieron ordenar las ofertas pendientes: ${error.message}`);
+  }
+  try {
     const evaluation = await autoEvaluate({ root, matches: result?.matches, settings: readSettings(root), send: sendMailMessage });
     if (evaluation.busy) console.log('Evaluación automática: otra corrida está evaluando; las ofertas quedaron en cola.');
     else if (!evaluation.disabled) console.log(`Evaluación automática: ${evaluation.evaluated} listas, ${evaluation.failed} fallidas.`);
@@ -369,11 +458,35 @@ export async function scanThenNotify(source, {
   return { ...result, scanError };
 }
 
+const USAGE = `Uso: node scan-and-notify.mjs getonboard|linkedin|--init|--preview|--test-email|--prune|--prune-preview
+
+  getonboard | linkedin  Escanea esa fuente, envía las alertas y evalúa las ofertas que calzan.
+  --init                 Inicializa el registro: las ofertas ya pendientes no se alertan.
+  --preview              Evalúa las ofertas pendientes y muestra el correo, sin enviarlo.
+  --test-email           Envía un correo de prueba.
+  --prune                Mueve a "Processed" las pendientes rechazadas o antiguas (job_alerts.prune_pending).
+  --prune-preview        Muestra cuántas se moverían, sin tocar data/pipeline.md.
+  --help                 Muestra esta ayuda.`;
+
 async function main(argv) {
-  if (argv.length !== 1 || !['getonboard', 'linkedin', '--init', '--preview', '--test-email'].includes(argv[0])) {
-    throw new Error('Uso: node scan-and-notify.mjs getonboard|linkedin|--init|--preview|--test-email');
+  if (argv.includes('--help') || argv.includes('-h')) {
+    console.log(USAGE);
+    return;
+  }
+  if (argv.length !== 1 || !['getonboard', 'linkedin', '--init', '--preview', '--test-email', '--prune', '--prune-preview'].includes(argv[0])) {
+    throw new Error(USAGE.split('\n')[0]);
   }
   const root = getCareerOpsRoot();
+  if (argv[0].startsWith('--prune')) {
+    const dryRun = argv[0] === '--prune-preview';
+    const result = await prunePending({ root, dryRun });
+    if (result.disabled) { console.log('Activa job_alerts.prune_pending.enabled en config/profile.yml.'); return; }
+    const reasons = {};
+    for (const line of result.lines ?? []) { const reason = line.split(' | skipped: ').at(-1); reasons[reason] = (reasons[reason] ?? 0) + 1; }
+    for (const [reason, count] of Object.entries(reasons)) console.log(`${count}\t${reason}`);
+    console.log(`Pendientes: ${result.moved} ofertas ${dryRun ? 'pasarían' : 'pasaron'} a procesadas.`);
+    return;
+  }
   if (argv[0] === '--init') {
     await initializeAlerts({ root });
     console.log('Registro de alertas inicializado. Las ofertas existentes no se enviarán de nuevo.');

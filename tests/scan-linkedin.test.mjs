@@ -5,6 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { delimiter, dirname, join, relative, resolve } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { listTree } from '../lib/walk-tree.mjs';
 
 import { canonicalLinkedInUrl, ingestJobs, normalizeJob, planQueries, readQueryState, readSearchConfig, runIncrementalScan, scanLocally } from '../scan-linkedin.mjs';
 
@@ -153,12 +154,7 @@ function runCli(root, args, extraEnv = {}) {
 }
 
 function allFiles(root) {
-  const files = [];
-  for (const entry of readdirSync(root, { withFileTypes: true })) {
-    const absolute = join(root, entry.name);
-    files.push(...(entry.isDirectory() ? allFiles(absolute).map((file) => join(entry.name, file)) : [entry.name]));
-  }
-  return files.sort();
+  return listTree(root).map((file) => relative(root, file)).sort();
 }
 
 test('readSearchConfig anchors relative tracker overrides at the repository root for an external data root', () => {

@@ -13,6 +13,7 @@ def load(name):
 
 pandape = load("pandape-jobs")
 acidlabs = load("acidlabs-jobs")
+chiletrabajos = load("chiletrabajos-jobs")
 
 PANDAPE_CARD = '''<a target="_blank" class="card card-vacancy mb-20" href="/Detail/14228034">
 <div class="card-body p-20"><h3 class="link" title="Desarrollador Fullstack Node.js / React">Desarrollador Fullstack Node.js / React</h3>
@@ -61,6 +62,28 @@ class AcidLabsTests(unittest.TestCase):
         self.assertIsNone(acidlabs.capable_interpreter(True, here, "/usr/bin/python3"))
         self.assertIsNone(acidlabs.capable_interpreter(False, here.with_name("missing"), "/usr/bin/python3"))
         self.assertIsNone(acidlabs.capable_interpreter(False, here, str(here)), "never hands over to itself")
+
+
+class ChiletrabajosTests(unittest.TestCase):
+    def test_search_cards_become_jobs_with_company_city_and_date(self):
+        markup = '''<div class="job-item with-thumb destacado no-hover ">
+<h2 class="title overflow-hidden"><a href="https://www.chiletrabajos.cl/trabajo/desarrollador-fullstack-backend-golang-3957864" class="font-weight-bold">Desarrollador Fullstack Backend – Golang /&#8230;</a></h2>
+<h3 class="meta"> Haibu solutions, <a href="https://www.chiletrabajos.cl/ciudad/santiago.html">Santiago</a></h3>
+<h3 class="meta"><a href='https://www.chiletrabajos.cl/trabajo/desarrollador-fullstack-backend-golang-3957864'><i class="far fa-calendar"></i> 31 de  Diciembre de 2026</a></h3>
+<p class="description">En haibu buscamos&#8230; <a href="https://www.chiletrabajos.cl/trabajo/desarrollador-fullstack-backend-golang-3957864" class="ver-mas-btn">Ver m&aacute;s</a></p></div>
+<div class="job-item "><h2 class="title"><a href="https://www.chiletrabajos.cl/trabajo/frontend-react-3957001">Frontend React</a></h2>
+<h3 class="meta"><a href="https://www.chiletrabajos.cl/ciudad/valparaiso.html">Valparaíso</a></h3></div>
+<div class="job-item "><a href="https://www.chiletrabajos.cl/ciudad/santiago.html">Santiago</a></div>'''
+        self.assertEqual(chiletrabajos.parse_cards(markup), [
+            {"title": "Desarrollador Fullstack Backend – Golang", "url": "https://www.chiletrabajos.cl/trabajo/desarrollador-fullstack-backend-golang-3957864",
+             "location": "Santiago, Chile", "company": "Haibu solutions", "date_posted": "2026-12-31"},
+            {"title": "Frontend React", "url": "https://www.chiletrabajos.cl/trabajo/frontend-react-3957001", "location": "Valparaíso, Chile"},
+        ])
+
+    def test_dates_that_are_not_dates_are_left_out(self):
+        self.assertEqual(chiletrabajos.posted_date(" 1 de  Enero de 2027"), "2027-01-01")
+        self.assertIsNone(chiletrabajos.posted_date("31 de Febrero de 2027"))
+        self.assertIsNone(chiletrabajos.posted_date("Hoy"))
 
 
 if __name__ == "__main__":

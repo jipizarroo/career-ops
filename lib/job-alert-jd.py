@@ -13,6 +13,8 @@ from bs4 import BeautifulSoup
 # Remote boards whose posting pages carry a schema.org JobPosting in JSON-LD.
 JSON_LD_HOSTS = {
     "remotive.com", "remoteok.com", "weworkremotely.com", "jobicy.com",
+    # Chilean board read by local/chiletrabajos-jobs.py.
+    "chiletrabajos.cl",
     # Teamtailor career sites of companies tracked in portals.yml.
     "careers.betterfly.com", "global66.teamtailor.com", "careers.geovictoria.com",
     # Hosted job pages of Lever and Ashby, which companies tracked in portals.yml use.

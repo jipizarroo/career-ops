@@ -4,20 +4,35 @@ https://acidlabs.com/en/jobs is a server-rendered listing, paged as /en/jobs/pag
 Only acidlabs.com is contacted, with no credentials. lib/job-alert-jd.py reads the
 description of each job URL emitted here. The listing shows no posting date.
 
+acidlabs.com accepts only TLS 1.3. The python3 a scheduled scan finds first is the
+one macOS ships, built on LibreSSL 2.8, which cannot speak it: there the script
+hands over to the project's .venv-linkedin interpreter.
+
 Usage: python3 local/acidlabs-jobs.py
 """
 
 import html
 import json
+import os
 import re
+import ssl
 import sys
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 HOST = "acidlabs.com"
 LISTING = f"https://{HOST}/en/jobs"
 CARD = re.compile(r'<a[^>]*href="(/en/jobs/[a-z0-9-]+-\d+)"[^>]*>(.*?)</a>', re.S)
 MAX_PAGES = 10
+VENV_PYTHON = Path(__file__).resolve().parent.parent / ".venv-linkedin/bin/python"
+
+
+def capable_interpreter(has_tls13=ssl.HAS_TLSv1_3, candidate=VENV_PYTHON, current=sys.executable):
+    """The interpreter to hand over to, or None when this one is the one to use."""
+    if has_tls13 or not candidate.exists() or os.path.samefile(candidate, current):
+        return None
+    return str(candidate)
 
 
 def clean(fragment):
@@ -67,4 +82,7 @@ def main():
 
 
 if __name__ == "__main__":
+    other = capable_interpreter()
+    if other:
+        os.execv(other, [other, os.path.abspath(__file__), *sys.argv[1:]])
     sys.exit(main())

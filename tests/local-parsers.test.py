@@ -54,6 +54,14 @@ class AcidLabsTests(unittest.TestCase):
             "location": "LATAM, hybrid",
         }])
 
+    def test_a_python_without_tls_1_3_hands_over_to_the_project_one(self):
+        # The scheduled scan runs macOS's python3 (LibreSSL 2.8), which acidlabs.com refuses.
+        here = Path(__file__)
+        self.assertEqual(acidlabs.capable_interpreter(False, here, "/usr/bin/python3"), str(here))
+        self.assertIsNone(acidlabs.capable_interpreter(True, here, "/usr/bin/python3"))
+        self.assertIsNone(acidlabs.capable_interpreter(False, here.with_name("missing"), "/usr/bin/python3"))
+        self.assertIsNone(acidlabs.capable_interpreter(False, here, str(here)), "never hands over to itself")
+
 
 if __name__ == "__main__":
     unittest.main()

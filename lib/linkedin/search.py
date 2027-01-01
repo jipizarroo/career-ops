@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 from contextlib import redirect_stdout
+from datetime import datetime, timezone
 from urllib.parse import urlencode, urlsplit
 
 import requests
@@ -40,6 +41,10 @@ original_request = requests.Session.request
 # out through the system curl, under curl's own name. JOBSPY_TRANSPORT=requests
 # keeps the requests transport.
 CURL = os.environ.get("JOBSPY_CURL", "/usr/bin/curl")
+# Response headers kept in the run log next to each status. They tell a refusal by
+# quota (Retry-After) from a bot challenge (cf-mitigated) and name the data center
+# that answered, which is what deciding how often to ask depends on.
+DIAGNOSTIC_HEADERS = ("Retry-After", "cf-mitigated", "x-li-fabric", "x-li-pop")
 request_count = 0
 last_request_at = None
 pages_answered = 0
@@ -48,7 +53,14 @@ failure_reason = None
 
 
 def log(event, **fields):
-    print(json.dumps({"event": event, **fields}), file=sys.stderr, flush=True)
+    at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    print(json.dumps({"event": event, "at": at, **fields}), file=sys.stderr, flush=True)
+
+
+def response_diagnostics(response):
+    """Size and the diagnostic headers of a response, for the run log."""
+    found = {name.lower().replace("-", "_"): str(response.headers.get(name))[:80] for name in DIAGNOSTIC_HEADERS if response.headers.get(name)}
+    return {"bytes": len(getattr(response, "text", None) or ""), **found}
 
 
 def clean_scalar(value):
@@ -101,16 +113,16 @@ def curl_request(session, method, url, *args, **kwargs):
     command = [
         CURL, "-q", "--silent", "--globoff", "--proto", "=https", "--noproxy", "*",
         "--connect-timeout", "10", "--max-time", "40", "--header", "Accept-Language: en-US,en;q=0.9",
-        "--output", "-", "--write-out", "%{stderr}%{http_code}\n%header{retry-after}", target,
+        "--output", "-", "--write-out", "%{stderr}%{http_code}" + "".join(f"\n%header{{{name.lower()}}}" for name in DIAGNOSTIC_HEADERS), target,
     ]
     try:
         done = subprocess.run(command, capture_output=True, timeout=60, check=False)
     except (OSError, subprocess.SubprocessError) as error:
         raise requests.RequestException(type(error).__name__) from None
-    status, _, retry_after = done.stderr.decode("utf-8", "replace").partition("\n")
+    status, *values = done.stderr.decode("utf-8", "replace").split("\n")
     if done.returncode != 0 or not status.isdigit() or int(status) < 100:
         raise requests.RequestException("curl")
-    headers = {"Retry-After": retry_after.strip()} if retry_after.strip() else {}
+    headers = {name: value.strip() for name, value in zip(DIAGNOSTIC_HEADERS, values) if value.strip()}
     return CurlResponse(target, int(status), headers, done.stdout.decode("utf-8", "replace"))
 
 
@@ -160,7 +172,7 @@ def guarded_request(session, method, url, *args, **kwargs):
             failure_reason = "redirect_outside_allowlist"
             log("request_blocked", reason=failure_reason)
             raise RuntimeError(failure_reason)
-        log("http_response", status=response.status_code)
+        log("http_response", status=response.status_code, **response_diagnostics(response))
         if response.status_code == 429 and retries < len(waits):
             wait = retry_wait(response, waits[retries])
             if wait is not None:
@@ -253,7 +265,7 @@ def main():
     try:
         for index, query in enumerate(queries, start=1):
             query_hours = query["hours"] or hours_old
-            log("query_start", index=index, hours=query_hours)
+            log("query_start", index=index, hours=query_hours, term=query["term"], location=query["location"])
             request_count_before = request_count
             pages_before = pages_answered
             offset = query["offset"]

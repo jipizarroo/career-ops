@@ -804,7 +804,8 @@ def scrape_jobs(**kwargs):
     encoding: 'utf8',
     timeout: 10_000,
   });
-  const events = (result, name) => result.stderr.split(/\r?\n/).filter((line) => line.startsWith('{')).map((line) => JSON.parse(line)).filter((event) => event.event === name);
+  const events = (result, name) => result.stderr.split(/\r?\n/).filter((line) => line.startsWith('{')).map((line) => JSON.parse(line)).filter((event) => event.event === name)
+    .map(({ at, ...event }) => event);
 
   // Pages 0 and 10 answer, page 20 is rate-limited: two rows go out and the query resumes at 20.
   const cut = run([{ term: 'Frontend', location: 'Chile' }]);
@@ -899,6 +900,15 @@ test('planQueries counts the interval from the last full answer and drops a stal
   assert.deepEqual(plan.due.map((query) => [query.term, query.hours, query.offset ?? 0]), [['React', 8, 0], ['Full Stack', 8, 10]]);
 });
 
+test('planQueries runs a query whose interval ends within seconds of the pass', () => {
+  // The pass four hours later started 0.3 s earlier in the minute than the one that checked the query.
+  const queries = [{ term: 'Frontend', location: 'Latin America', minIntervalHours: 4 }];
+  const state = { version: 1, queries: { 'frontend | latin america': { last_completed_at: '2027-01-01T10:15:04.470Z', last_checked_at: '2027-01-01T10:15:04.470Z' } } };
+  const plan = (now) => planQueries(queries, state, { now: new Date(now), maxHours: 24 });
+  assert.equal(plan('2027-01-01T14:15:04.125Z').due.length, 1);
+  assert.equal(plan('2027-01-01T13:45:04.125Z').waiting.length, 1);
+});
+
 test('the Python runner sends each request through curl under curl\'s own name', () => {
   const root = makeRoot();
   // A stand-in for curl: records its arguments, answers 429 with Retry-After once, then a page.
@@ -909,7 +919,7 @@ count=$((count + 1))
 echo "$count" > "${root}/calls"
 echo "$*" | tr '\\n' ' ' >> "${root}/arguments"
 echo >> "${root}/arguments"
-if [ "$count" = "1" ]; then printf '429\\n0' >&2; exit 0; fi
+if [ "$count" = "1" ]; then printf 'challenge page'; printf '429\\n0\\nchallenge\\nprod-lva1' >&2; exit 0; fi
 if [ "$count" = "3" ]; then exit 7; fi
 printf '<li>posting</li>'
 printf '200\\n' >&2
@@ -945,6 +955,14 @@ def scrape_jobs(**kwargs):
   const recovered = run();
   assert.equal(recovered.status, 0, recovered.stderr);
   assert.match(recovered.stderr, /BODY=<li>posting<\/li> STATUS=200/);
+  // Each answer is logged with its time, its size and the headers that tell a quota from a challenge.
+  const answers = recovered.stderr.split('\n').filter((line) => line.includes('"http_response"')).map((line) => JSON.parse(line));
+  assert.deepEqual(answers.map(({ at, ...rest }) => rest), [
+    { event: 'http_response', status: 429, bytes: 14, retry_after: '0', cf_mitigated: 'challenge', x_li_fabric: 'prod-lva1' },
+    { event: 'http_response', status: 200, bytes: 16 },
+  ]);
+  assert.match(answers[0].at, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00$/);
+  assert.match(recovered.stderr, /"event": "query_start", "at": "[^"]+", "index": 1, "hours": 24, "term": "Full Stack", "location": "Latin America"/);
   const calls = readFileSync(join(root, 'arguments'), 'utf8').trim().split('\n').map((line) => line.trim());
   assert.equal(calls.length, 2);
   // The query goes in the URL; no browser User-Agent, no proxy, no curl config file, no redirects followed.

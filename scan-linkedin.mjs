@@ -660,6 +660,11 @@ export function readQueryState(statePath) {
 // the results have moved and it starts over.
 const RESUME_MAX_AGE_MS = 3 * 60 * 60_000;
 
+// Scheduled passes start a few seconds apart from the exact half hour, so a query
+// checked at 10:15:04 is "3.9999 hours ago" at 14:15:03. Without this slack it
+// would wait one more pass for no reason.
+const INTERVAL_SLACK_HOURS = 5 / 60;
+
 // Splits the configured queries into the ones this run asks for (`due`, the one
 // longest without completing first, each with its own window in hours) and the
 // ones still inside their min_interval_hours (`waiting`). The interval counts
@@ -675,7 +680,7 @@ export function planQueries(queries, state, { now, maxHours }) {
     const elapsedHours = Number.isFinite(last) ? Math.max(0, (now.getTime() - last) / 3_600_000) : null;
     const checked = Date.parse(saved.last_checked_at ?? saved.last_completed_at ?? '');
     const checkedHours = Number.isFinite(checked) ? Math.max(0, (now.getTime() - checked) / 3_600_000) : null;
-    if (checkedHours != null && query.minIntervalHours && checkedHours < query.minIntervalHours) {
+    if (checkedHours != null && query.minIntervalHours && checkedHours + INTERVAL_SLACK_HOURS < query.minIntervalHours) {
       waiting.push({ ...query, elapsedHours: checkedHours });
       continue;
     }

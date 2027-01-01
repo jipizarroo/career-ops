@@ -77,6 +77,25 @@ class DescriptionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 module.fetch_description(url)
 
+    def test_company_boards_are_read_from_their_public_posting(self):
+        job = {"title": "Senior Frontend Engineer", "company_name": "Topsort", "location": {"name": "Santiago, Chile"},
+               "content": "&lt;p&gt;You will build React interfaces. " + "TypeScript every day. " * 20 + "&lt;/p&gt;"}
+        result = module.extract_description(json.dumps(job), 'greenhouse')
+        self.assertIn('Senior Frontend Engineer', result)
+        self.assertIn('Empresa: Topsort', result)
+        self.assertIn('Ubicación: Santiago, Chile', result)
+        self.assertIn('You will build React interfaces.', result)
+        self.assertNotIn('<p>', result)
+        self.assertIsNone(module.extract_description('<html>Not found</html>', 'greenhouse'))
+        target = module.company_board_target
+        self.assertEqual(target('job-boards.greenhouse.io', '/topsort/jobs/5510526008'),
+                         ('https://boards-api.greenhouse.io/v1/boards/topsort/jobs/5510526008', 'greenhouse'))
+        self.assertEqual(target('tekton-labs.breezy.hr', '/p/d84b93d14f84-devops-engineer'), ('https://tekton-labs.breezy.hr/p/d84b93d14f84-devops-engineer', 'json-ld'))
+        self.assertEqual(target('imagemaker.pinpointhq.com', '/en/postings/86d2ab0d')[1], 'json-ld')
+        for host, path in [('job-boards.greenhouse.io', '/topsort'), ('job-boards.greenhouse.io', '/topsort/jobs/../x'),
+                           ('evil.example', '/topsort/jobs/123456'), ('breezy.hr', '/p/x'), ('a.b.breezy.hr', '/p/x'), ('x.breezy.hr.evil.example', '/p/x')]:
+            self.assertIsNone(target(host, path))
+
     def test_single_element_boards_keep_the_posting_and_drop_the_application_form(self):
         text = 'Buscamos experiencia en React, Next.js y Node.js. ' * 10
         acid = f'<nav>Blog</nav><main><h1>Senior Frontend Developer</h1><p>{text}</p><form>Adjunta tu CV</form></main><footer>Contacto</footer>'

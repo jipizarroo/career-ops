@@ -15,7 +15,13 @@ JSON_LD_HOSTS = {
     "remotive.com", "remoteok.com", "weworkremotely.com", "jobicy.com",
     # Teamtailor career sites of companies tracked in portals.yml.
     "careers.betterfly.com", "global66.teamtailor.com", "careers.geovictoria.com",
+    # Hosted job pages of Lever and Ashby, which companies tracked in portals.yml use.
+    "jobs.lever.co", "jobs.ashbyhq.com",
 }
+# Breezy and Pinpoint give each company its own subdomain; their job pages carry JSON-LD too.
+JSON_LD_HOST_SUFFIXES = (".breezy.hr", ".pinpointhq.com")
+GREENHOUSE_HOSTS = {"job-boards.greenhouse.io", "boards.greenhouse.io"}
+GREENHOUSE_JOB = re.compile(r"/([a-z0-9][a-z0-9_-]{0,80})/jobs/(\d{4,20})")
 WORKING_NOMADS_FEED = "https://www.workingnomads.com/api/exposed_jobs/"
 DATA_ROOT = Path(os.environ.get("CAREER_OPS_ROOT") or Path(__file__).resolve().parents[1])
 INDEED_CACHE = DATA_ROOT / "data" / "parser-output" / "indeed" / "descriptions.json"
@@ -108,6 +114,36 @@ def rankmi_text(body):
     return bounded("\n\n".join(line for line in lines if line))
 
 
+def greenhouse_text(body):
+    """Plain text from Greenhouse's public job JSON: title, company and location, then the posting."""
+    try:
+        job = json.loads(body)
+    except ValueError:
+        return None
+    if not isinstance(job, dict):
+        return None
+    location = job.get("location") if isinstance(job.get("location"), dict) else {}
+    lines = [
+        str(job.get("title") or ""),
+        f"Empresa: {job.get('company_name')}" if job.get("company_name") else "",
+        f"Ubicación: {location.get('name')}" if location.get("name") else "",
+        html_text(job.get("content")),
+    ]
+    return bounded("\n\n".join(line for line in lines if line))
+
+
+def company_board_target(host, path):
+    """(address to read, reader) for a posting on a company's own job board, or None."""
+    job = GREENHOUSE_JOB.fullmatch(path)
+    if host in GREENHOUSE_HOSTS and job:
+        # The job page is JavaScript; the same posting is public JSON on the board API.
+        return f"https://boards-api.greenhouse.io/v1/boards/{job.group(1)}/jobs/{job.group(2)}", "greenhouse"
+    tenant = next((host[: -len(suffix)] for suffix in JSON_LD_HOST_SUFFIXES if host.endswith(suffix)), None)
+    if tenant and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", tenant) and path.count("/") >= 2:
+        return f"https://{host}{path}", "json-ld"
+    return None
+
+
 TECLA_SALARY = {"montly": "al mes", "monthly": "al mes", "hourly": "por hora"}
 
 
@@ -157,6 +193,8 @@ def extract_description(html, source):
         return rankmi_text(html)
     if source == "tecla":
         return tecla_text(html)
+    if source == "greenhouse":
+        return greenhouse_text(html)
     soup = BeautifulSoup(html, "html.parser")
     if source == "linkedin":
         description = soup.select_one(".description__text")
@@ -298,6 +336,8 @@ def fetch_description(url):
     elif host.removeprefix("www.") in JSON_LD_HOSTS and parsed.path.count("/") >= 2:
         target = url
         source = "json-ld"
+    elif not parsed.query and company_board_target(host, parsed.path):
+        target, source = company_board_target(host, parsed.path)
     else:
         raise ValueError("unsupported_source")
     if source == "linkedin" and os.path.isfile(CURL):

@@ -470,6 +470,14 @@ test('the local runner prepares the pinned uv environment once and returns JSONL
   await scanLocally(config, { hoursOld: 12, limit: 3 }, { ...options, runId: 'second' });
   const repeatedUvCalls = readFileSync(uvStub.callsFile, 'utf8').trim().split(/\r?\n/);
   assert.equal(repeatedUvCalls.length, 2);
+
+  // A query's own limit travels with it, unless --limit overrides every query.
+  const capped = { ...config, queries: [{ term: 'Frontend', location: 'Chile' }, { term: 'Frontend', location: 'Latin America', minIntervalHours: 12, resultsPerQuery: 20 }] };
+  await scanLocally(capped, {}, { ...options, runId: 'third' });
+  await scanLocally(capped, { limit: 3 }, { ...options, runId: 'fourth' });
+  const sent = readFileSync(pythonCallsPath, 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line)).filter((call) => call.command === 'search.py').slice(-2);
+  assert.deepEqual(sent[0].queries, [{ term: 'Frontend', location: 'Chile' }, { term: 'Frontend', location: 'Latin America', results: 20 }]);
+  assert.deepEqual(sent[1].queries, [{ term: 'Frontend', location: 'Chile' }, { term: 'Frontend', location: 'Latin America' }]);
   assert.equal(readdirSync(config.outputDir).some((name) => name.endsWith('-runner.log')), true);
 });
 
@@ -602,6 +610,55 @@ def scrape_jobs(**kwargs):
   assert.doesNotMatch(overBudget.stderr, /"rate_limit_retry"/);
 });
 
+test('the Python runner retries once per run, not once per request, and honors a query\'s own limit', () => {
+  const root = makeRoot();
+  writeFileSync(join(root, 'requests.py'), `
+class Response:
+    history = []
+    headers = {}
+
+    def __init__(self, url, status):
+        self.url = url
+        self.status_code = status
+
+    def close(self):
+        pass
+
+class Session:
+    trust_env = True
+    calls = 0
+
+    def request(self, method, url, *args, **kwargs):
+        Session.calls += 1
+        return Response(url, 429 if Session.calls in (1, 3) else 200)
+
+class RequestException(Exception):
+    pass
+`);
+  writeFileSync(join(root, 'jobspy.py'), `
+import requests
+
+def scrape_jobs(**kwargs):
+    print("WANTED=%s:%d" % (kwargs["location"], kwargs["results_wanted"]))
+    for page in range(2):
+        requests.Session().request("GET", "https://www.linkedin.com/jobs/search")
+`);
+  const result = spawnSync('python3', [join(REPO, 'lib/linkedin/search.py')], {
+    cwd: root,
+    env: { ...process.env, PYTHONPATH: root, JOBSPY_HOURS_OLD: '24', JOBSPY_RESULTS_PER_QUERY: '30', JOBSPY_QUERY_PAUSE_SECONDS: '0-0', JOBSPY_TRANSPORT: 'requests', JOBSPY_RATE_LIMIT_RETRY_SECONDS: '0' },
+    input: JSON.stringify([{ term: 'Frontend', location: 'Latin America', results: 20 }]),
+    encoding: 'utf8',
+    timeout: 10_000,
+  });
+  assert.equal(result.status, 2, result.stderr);
+  assert.match(result.stderr, /WANTED=Latin America:20/);
+  const events = result.stderr.trim().split(/\r?\n/).filter((line) => line.startsWith('{')).map((line) => JSON.parse(line));
+  // The first refusal is retried and passes; the second one, on the next page, ends the run.
+  assert.deepEqual(events.filter((event) => event.event === 'http_response').map((event) => event.status), [429, 200, 429]);
+  assert.equal(events.filter((event) => event.event === 'rate_limit_retry').length, 1);
+  assert.ok(events.some((event) => event.event === 'query_error' && event.reason === 'rate_limited'));
+});
+
 test('local runner keeps results from completed queries after a partial stop', async () => {
   const root = makeRoot();
   const config = fixtureConfig(root);
@@ -665,6 +722,17 @@ test('readSearchConfig reads an optional per-query minimum interval', () => {
   ]);
   writeFileSync(profile, 'linkedin_scan:\n  queries:\n    - term: Frontend\n      location: Chile\n      min_interval_hours: 0\n');
   assert.throws(() => readSearchConfig({ root }), /min_interval_hours/);
+});
+
+test('readSearchConfig reads an optional per-query limit of results', () => {
+  const root = makeRoot();
+  const profile = join(root, 'config/profile.yml');
+  writeFileSync(profile, 'linkedin_scan:\n  results_per_query: 30\n  queries:\n    - term: Frontend\n      location: Chile\n    - term: Frontend\n      location: Latin America\n      results_per_query: 20\n');
+  const config = readSearchConfig({ root });
+  assert.equal(config.resultsPerQuery, 30);
+  assert.deepEqual(config.queries, [{ term: 'Frontend', location: 'Chile' }, { term: 'Frontend', location: 'Latin America', resultsPerQuery: 20 }]);
+  writeFileSync(profile, 'linkedin_scan:\n  queries:\n    - term: Frontend\n      location: Chile\n      results_per_query: 51\n');
+  assert.throws(() => readSearchConfig({ root }), /results_per_query/);
 });
 
 test('planQueries asks only for the stretch since each query last completed, stalest first', () => {

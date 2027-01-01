@@ -23,13 +23,15 @@ PARTIAL_EXIT = 3
 PAGE_SIZE = 10
 ALLOWED_HOST = "www.linkedin.com"
 # A request LinkedIn answers with HTTP 429 is retried after these waits (seconds,
-# one entry per retry). The whole run waits at most RETRY_BUDGET_SECONDS, so the
-# Node caller's timeout never cuts a run that still holds complete queries.
-# Two retries only: LinkedIn answers or refuses request by request (its data
-# centers disagree for a while about an address), so a second and third try often
-# pass, and a longer wait does not pass more often. Past that the caller comes
-# back later and resumes the cut query from the page it reached.
-DEFAULT_RETRY_WAITS = (45.0, 90.0)
+# one entry per retry of the whole run, not of each request). The run waits at
+# most RETRY_BUDGET_SECONDS, so the Node caller's timeout never cuts a run that
+# still holds complete queries.
+# One retry per run: LinkedIn refuses about two requests in three whatever came
+# before, retries included, and half of the refusals logged up to 2027-01-01 were
+# retries. Waiting under a minute passed 12 times in 50, 80 to 125 seconds 11 in
+# 28. Past the retry the caller comes back on its next pass and resumes the cut
+# query from the page it reached.
+DEFAULT_RETRY_WAITS = (90.0,)
 # Every request waits this long after the previous one (seconds, "low-high"):
 # LinkedIn starts refusing an address that asks in bursts.
 DEFAULT_REQUEST_PAUSE = "25-40"
@@ -48,6 +50,7 @@ DIAGNOSTIC_HEADERS = ("Retry-After", "cf-mitigated", "x-li-fabric", "x-li-pop")
 request_count = 0
 last_request_at = None
 pages_answered = 0
+retries_used = 0
 retry_wait_spent = 0.0
 failure_reason = None
 
@@ -147,10 +150,9 @@ def send_request(session, method, url, *args, **kwargs):
 
 
 def guarded_request(session, method, url, *args, **kwargs):
-    global request_count, pages_answered, retry_wait_spent, failure_reason
+    global request_count, pages_answered, retries_used, retry_wait_spent, failure_reason
     session.trust_env = False
     waits = retry_waits()
-    retries = 0
     while True:
         request_count += 1
         host = urlsplit(url).hostname
@@ -173,13 +175,13 @@ def guarded_request(session, method, url, *args, **kwargs):
             log("request_blocked", reason=failure_reason)
             raise RuntimeError(failure_reason)
         log("http_response", status=response.status_code, **response_diagnostics(response))
-        if response.status_code == 429 and retries < len(waits):
-            wait = retry_wait(response, waits[retries])
+        if response.status_code == 429 and retries_used < len(waits):
+            wait = retry_wait(response, waits[retries_used])
             if wait is not None:
-                retries += 1
+                retries_used += 1
                 retry_wait_spent += wait
                 # Not an http_error event: the Node caller reads that one as the run's failure.
-                log("rate_limit_retry", retry=retries, wait_seconds=round(wait, 1))
+                log("rate_limit_retry", retry=retries_used, wait_seconds=round(wait, 1))
                 response.close()
                 time.sleep(wait)
                 continue
@@ -216,7 +218,11 @@ def read_queries():
         offset = query.get("offset") or 0
         if isinstance(offset, bool) or not isinstance(offset, int) or not 0 <= offset <= 990 or offset % PAGE_SIZE:
             raise ValueError("offset inválido")
-        checked.append({"term": term.strip(), "location": location.strip(), "hours": hours, "offset": offset})
+        # Optional per-query limit of postings; without it the query uses JOBSPY_RESULTS_PER_QUERY.
+        results = query.get("results")
+        if results is not None and (isinstance(results, bool) or not isinstance(results, int) or not 1 <= results <= 50):
+            raise ValueError("results inválido")
+        checked.append({"term": term.strip(), "location": location.strip(), "hours": hours, "offset": offset, "results": results})
     return checked
 
 
@@ -276,7 +282,7 @@ def main():
                         site_name=["linkedin"],
                         search_term=query["term"],
                         location=query["location"],
-                        results_wanted=max(1, results_wanted - offset),
+                        results_wanted=max(1, (query["results"] or results_wanted) - offset),
                         hours_old=query_hours,
                         fetch_description=False,
                         verbose=0,

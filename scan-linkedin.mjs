@@ -105,7 +105,10 @@ function configuredQueries(profile) {
     const key = `${term.toLowerCase()}\u0000${location.toLowerCase()}`;
     const minIntervalHours = entry.min_interval_hours == null ? defaultInterval
       : toPositiveInteger(entry.min_interval_hours, `linkedin_scan.queries[${index}].min_interval_hours`, 168);
-    unique.set(key, minIntervalHours ? { term, location, minIntervalHours } : { term, location });
+    // A query's own results_per_query caps its pages (ten postings each); without it the global one applies.
+    const resultsPerQuery = entry.results_per_query == null ? null
+      : toPositiveInteger(entry.results_per_query, `linkedin_scan.queries[${index}].results_per_query`, 50);
+    unique.set(key, { term, location, ...(minIntervalHours ? { minIntervalHours } : {}), ...(resultsPerQuery ? { resultsPerQuery } : {}) });
   }
   if (unique.size > 20) throw new Error('linkedin_scan.queries admite hasta 20 consultas');
   return [...unique.values()];
@@ -747,7 +750,11 @@ function recordScanOutcome(statePath, configured, sent, { completed = [], partia
 export async function scanLocally(config, overrides = {}, options = {}) {
   const runId = options.runId ?? safeRunId();
   const queries = (overrides.queries ?? config.queries)
-    .map(({ term, location, hours, offset }) => ({ term, location, ...(hours ? { hours } : {}), ...(offset ? { offset } : {}) }));
+    .map(({ term, location, hours, offset, resultsPerQuery }) => ({
+      term, location, ...(hours ? { hours } : {}), ...(offset ? { offset } : {}),
+      // --limit on the command line overrides every query's own limit.
+      ...(resultsPerQuery && overrides.limit == null ? { results: resultsPerQuery } : {}),
+    }));
   let runnerStderr = '';
   try {
     const environment = options.pythonExecutable
@@ -832,7 +839,10 @@ function printPlan(config, args, plan) {
   const hoursOld = args.hours ?? config.hoursOld;
   const limit = args.limit ?? config.resultsPerQuery;
   process.stdout.write(`Consultas LinkedIn: ${config.queries.length}\n`);
-  for (const query of plan.due) process.stdout.write(`- ${query.term} | ${query.location}: últimas ${query.hours} h\n`);
+  for (const query of plan.due) {
+    const own = query.resultsPerQuery && args.limit == null ? `, hasta ${query.resultsPerQuery} resultados` : '';
+    process.stdout.write(`- ${query.term} | ${query.location}: últimas ${query.hours} h${own}\n`);
+  }
   for (const query of plan.waiting) {
     process.stdout.write(`- ${query.term} | ${query.location}: en espera (cada ${query.minIntervalHours} h, completada hace ${query.elapsedHours.toFixed(1)} h)\n`);
   }

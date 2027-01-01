@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { load } from 'js-yaml';
+import { dump, load } from 'js-yaml';
 import { getCareerOpsRoot, getProfilePath } from './path-resolver.mjs';
 import { withPipelineLock } from './pipeline-lock.mjs';
 import { atomicWriteFile, buildTitleFilter, loadBlacklist, findBlacklistEntry } from './scan.mjs';
@@ -22,7 +22,20 @@ const executeFile = promisify(execFile);
 const SCANS = {
   getonboard: ['scan.mjs', '--since', '1'],
   linkedin: ['scan-linkedin.mjs', '--hours', '24'],
+  // Only the companies tracked in portals.yml: their own boards are public APIs that
+  // answer without limits, so this pass runs far more often than the job boards'.
+  companies: ['scan.mjs', '--since', '1'],
 };
+
+// Writes portals.yml without its job boards and search queries, for the `companies`
+// pass: the same filters and tracked companies, nothing else to ask.
+export function writeCompanyPortals(root) {
+  const source = process.env.CAREER_OPS_PORTALS || join(root, 'portals.yml');
+  const { job_boards: boards, search_queries: queries, ...rest } = load(readFileSync(source, 'utf8')) ?? {};
+  const target = join(root, 'data/portals-companies.yml');
+  atomicWriteFile(target, `# Generado desde portals.yml en cada pasada "companies" de scan-and-notify.mjs. No editar.\n${dump(rest)}`);
+  return target;
+}
 const MAIL_SCRIPT = `
 on run argv
   set senderAddress to item 1 of argv
@@ -406,11 +419,13 @@ function stayAwakeDuringPass() {
   }
 }
 
-async function runScan(source) {
+async function runScan(source, root = getCareerOpsRoot()) {
   const [script, ...args] = SCANS[source];
+  const env = source === 'companies' ? { ...process.env, CAREER_OPS_PORTALS: writeCompanyPortals(root) } : process.env;
   await new Promise((resolvePromise, reject) => {
     const child = spawn(process.execPath, [join(CODE_ROOT, script), ...args], {
       cwd: CODE_ROOT,
+      env,
       stdio: 'inherit',
     });
     child.once('error', reject);
@@ -432,7 +447,7 @@ export async function scanThenNotify(source, {
 } = {}) {
   const since = now();
   let scanError = null;
-  try { await scan(source); } catch (error) { scanError = error; }
+  try { await scan(source, root); } catch (error) { scanError = error; }
   let result;
   let notifyError = null;
   try { result = await notify({ root }); } catch (error) { notifyError = error; }
@@ -458,9 +473,10 @@ export async function scanThenNotify(source, {
   return { ...result, scanError };
 }
 
-const USAGE = `Uso: node scan-and-notify.mjs getonboard|linkedin|--init|--preview|--test-email|--prune|--prune-preview
+const USAGE = `Uso: node scan-and-notify.mjs getonboard|linkedin|companies|--init|--preview|--test-email|--prune|--prune-preview
 
   getonboard | linkedin  Escanea esa fuente, envía las alertas y evalúa las ofertas que calzan.
+  companies              Lo mismo, solo con las empresas seguidas en portals.yml (sin las bolsas).
   --init                 Inicializa el registro: las ofertas ya pendientes no se alertan.
   --preview              Evalúa las ofertas pendientes y muestra el correo, sin enviarlo.
   --test-email           Envía un correo de prueba.
@@ -473,7 +489,7 @@ async function main(argv) {
     console.log(USAGE);
     return;
   }
-  if (argv.length !== 1 || !['getonboard', 'linkedin', '--init', '--preview', '--test-email', '--prune', '--prune-preview'].includes(argv[0])) {
+  if (argv.length !== 1 || !['getonboard', 'linkedin', 'companies', '--init', '--preview', '--test-email', '--prune', '--prune-preview'].includes(argv[0])) {
     throw new Error(USAGE.split('\n')[0]);
   }
   const root = getCareerOpsRoot();
@@ -495,7 +511,7 @@ async function main(argv) {
   if (argv[0] === '--test-email') {
     await sendMailMessage(readSettings(root), {
       subject: 'career-ops: prueba de alertas de ofertas',
-      body: 'Este es un email de prueba de career-ops. Las alertas avisarán cuando los escaneos de Get on Board o LinkedIn encuentren ofertas nuevas que pasen los filtros. Get on Board se escanea a las 10:00, 15:00, 19:00 y 23:00 de Santiago de Chile. LinkedIn se revisa cada media hora y cada búsqueda se repite como máximo cada cuatro horas. No se envían postulaciones automáticamente.',
+      body: 'Este es un email de prueba de career-ops. Las alertas avisarán cuando los escaneos de Get on Board o LinkedIn encuentren ofertas nuevas que pasen los filtros. Las bolsas se escanean a las 10:00, 15:00, 19:00 y 23:00 de Santiago de Chile, y los portales de las empresas seguidas cada hora. LinkedIn se revisa cada media hora: las búsquedas de Chile cada dos horas y las de Latinoamérica cada doce. No se envían postulaciones automáticamente.',
     });
     console.log('Mail aceptó el email de prueba.');
     return;

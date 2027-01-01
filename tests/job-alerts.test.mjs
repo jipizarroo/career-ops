@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { buildAlertMessage, initializeAlerts, notifyNewOffers, parseAlertOffers, prunePending, scanThenNotify, machineAsleep } from '../scan-and-notify.mjs';
+import { buildAlertMessage, initializeAlerts, notifyNewOffers, parseAlertOffers, prunePending, scanThenNotify, machineAsleep, writeCompanyPortals } from '../scan-and-notify.mjs';
 
 function fixture(t, { enabled = true } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'career-ops-alert-test-'));
@@ -463,4 +463,31 @@ test('rows that leave the pending section do not leave their blank separators pi
     '# Pipeline', '', '## Pending', '', row('keep'), '', row('stay'), '', '## Processed', '',
     `${row('gone').replace('[ ]', '[x]')} | skipped: no calza con el perfil`, `${row('gone-too').replace('[ ]', '[x]')} | skipped: no calza con el perfil`, '',
   ].join('\n'));
+});
+
+test('the companies pass scans the tracked companies with the same filters and no job boards', async (t) => {
+  const f = fixture(t);
+  writeFileSync(join(f.root, 'portals.yml'), [
+    'title_filter:', '  positive: [Frontend]',
+    'search_queries:', '  - name: web', '    query: site:example.com frontend',
+    'tracked_companies:', '  - name: Acme', '    careers_url: https://jobs.lever.co/acme', '    enabled: true',
+    'job_boards:', '  - name: Some Board', '    careers_url: https://board.example', '    enabled: true', '',
+  ].join('\n'));
+  const before = process.env.CAREER_OPS_PORTALS;
+  delete process.env.CAREER_OPS_PORTALS;
+  t.after(() => { if (before !== undefined) process.env.CAREER_OPS_PORTALS = before; });
+  const written = writeCompanyPortals(f.root);
+  assert.equal(written, join(f.root, 'data/portals-companies.yml'));
+  const text = readFileSync(written, 'utf8');
+  assert.match(text, /title_filter:\n  positive:\n    - Frontend/);
+  assert.match(text, /tracked_companies:\n  - name: Acme\n    careers_url: https:\/\/jobs\.lever\.co\/acme/);
+  assert.doesNotMatch(text, /job_boards|search_queries|Some Board/);
+
+  // The pass hands its root to the scan, which is where the derived file is written.
+  const calls = [];
+  await scanThenNotify('companies', {
+    root: f.root, scan: async (source, root) => { calls.push([source, root]); }, notify: async () => ({ count: 0 }),
+    health: async () => {}, autoEvaluate: async () => ({ disabled: true }), prune: async () => ({ moved: 0 }),
+  });
+  assert.deepEqual(calls, [['companies', f.root]]);
 });
